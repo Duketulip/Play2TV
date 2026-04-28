@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "play2TV",
+  "version": "0.1.0",
+  "description": "将网页视频一键投屏到 DLNA 电视",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "nativeMessaging",
+    "webRequest",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://*/",
+    "https://*/"
+  ],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "action": {
+    "default_title": "play2TV - 投屏到电视"
+  }
+}

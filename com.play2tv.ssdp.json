@@ -1,0 +1,7 @@
+{
+  "name": "com.play2tv.ssdp",
+  "description": "SSDP DLNA device scanner for play2TV",
+  "path": "ssdp-scanner.cmd",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://YOUR_EXTENSION_ID_HERE"]
+}
