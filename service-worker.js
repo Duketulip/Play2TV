@@ -1,4 +1,4 @@
-importScripts('utils.js', 'dlna-controller.js');
+importScripts('utils.js');
 
 const NATIVE_HOST = 'com.play2tv.ssdp';
 const SCAN_TIMEOUT = 15000;
@@ -12,6 +12,8 @@ let selectedDevice = null;
 let sniffingEnabled = false;
 let sniffingStats = { totalRequests: 0, videoRequests: 0, sniffedCount: 0 };
 let pendingReinjectTabs = new Set();
+let proxyPort = 0;
+let proxyEnabled = true;
 
 const DEVICE_CACHE_KEY = 'play2tv_cached_devices';
 const SELECTED_DEVICE_KEY = 'play2tv_selected_device';
@@ -213,8 +215,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       break;
 
     case 'PLAY_VIDEO':
-      handlePlayVideo(message.payload, sendResponse);
+      if (proxyEnabled && proxyPort > 0) {
+        handleProxyPlay(message.payload, sendResponse);
+      } else {
+        handleDirectPlay(message.payload, sendResponse);
+      }
       return true;
+
+    case 'PROXY_TOGGLE':
+      proxyEnabled = !!message.payload?.enabled;
+      log.info(`Proxy mode: ${proxyEnabled ? 'ON' : 'OFF'}`);
+      sendResponse({ type: 'PROXY_STATUS', payload: { enabled: proxyEnabled, port: proxyPort } });
+      break;
+
+    case 'GET_PROXY_STATUS':
+      sendResponse({ type: 'PROXY_STATUS', payload: { enabled: proxyEnabled, port: proxyPort } });
+      break;
 
     case 'PAUSE':
       handlePause(sendResponse);
@@ -289,11 +305,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 async function handleScanDevices(sendResponse) {
-  log.info('Connecting to native SSDP scanner...');
+  log.info('Connecting to native host server...');
 
   try {
     const port = chrome.runtime.connectNative(NATIVE_HOST);
     nativePort = port;
+    let serverReady = false;
 
     const result = await new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
@@ -302,8 +319,14 @@ async function handleScanDevices(sendResponse) {
       }, SCAN_TIMEOUT);
 
       port.onMessage.addListener((msg) => {
+        if (msg.type === 'SERVER_READY' && !serverReady) {
+          serverReady = true;
+          proxyPort = msg.payload?.port || 0;
+          log.info(`Server ready, proxy on port ${proxyPort}`);
+          port.postMessage({ type: 'SCAN' });
+          return;
+        }
         clearTimeout(timeout);
-        port.disconnect();
         resolve(msg);
       });
 
@@ -312,11 +335,7 @@ async function handleScanDevices(sendResponse) {
         const err = chrome.runtime.lastError;
         reject(new Error(err ? `Native host error: ${err.message}` : 'Native host disconnected'));
       });
-
-      port.postMessage({ type: 'SCAN' });
     });
-
-    nativePort = null;
 
     if (result.type === 'ERROR') {
       log.error('Scanner error', result.payload);
@@ -339,81 +358,137 @@ async function handleScanDevices(sendResponse) {
   }
 }
 
-async function handlePlayVideo(payload, sendResponse) {
+async function handleDirectPlay(payload, sendResponse) {
   const device = payload.device || selectedDevice;
   const videoURL = payload.url;
 
-  if (!device) {
-    sendResponse({ type: 'ERROR', payload: { message: 'No device selected' } });
-    return;
-  }
-  if (!videoURL) {
-    sendResponse({ type: 'ERROR', payload: { message: 'No video URL' } });
-    return;
-  }
+  if (!device) { sendResponse({ type: 'ERROR', payload: { message: 'No device selected' } }); return; }
+  if (!videoURL) { sendResponse({ type: 'ERROR', payload: { message: 'No video URL' } }); return; }
 
-  log.info(`Play video: ${videoURL} → ${device.name}`);
+  log.info(`Direct play: ${videoURL.substring(0, 80)}... → ${device.name}`);
   selectedDevice = device;
 
-  const result = await playURI(device, videoURL, log);
-  log.info(`Play result: ${result.success ? 'OK' : 'FAIL'}`, result);
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    port.postMessage({ type: 'TV_PLAY', payload: { device, url: videoURL } });
 
-  if (result.success) {
-    sendResponse({ type: 'PLAYING', payload: { device: device.name, url: videoURL } });
-  } else {
-    let msg = 'Play failed';
-    if (result.phase === 'SetAVTransportURI') msg = 'TV rejected the video URL (format may not be supported)';
-    else if (result.phase === 'Play') msg = 'TV accepted URL but failed to start playback';
-    log.error(msg, result);
-    sendResponse({ type: 'ERROR', payload: { message: `${msg} [${result.phase}]` } });
+    const result = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { port.disconnect(); reject(new Error('Timeout')); }, 15000);
+      port.onMessage.addListener((msg) => { clearTimeout(timeout); port.disconnect(); resolve(msg); });
+      port.onDisconnect.addListener(() => { clearTimeout(timeout); reject(new Error(chrome.runtime.lastError?.message || 'Disconnected')); });
+    });
+
+    if (result.type === 'PLAYING') {
+      sendResponse({ type: 'PLAYING', payload: { device: device.name, url: videoURL } });
+    } else {
+      sendResponse({ type: 'ERROR', payload: { message: result.payload?.message || 'Play failed' } });
+    }
+  } catch (err) {
+    sendResponse({ type: 'ERROR', payload: { message: err.message } });
+  }
+}
+
+async function handleProxyPlay(payload, sendResponse) {
+  const device = payload.device || selectedDevice;
+  const videoURL = payload.url;
+
+  if (!device) { sendResponse({ type: 'ERROR', payload: { message: 'No device selected' } }); return; }
+  if (!videoURL) { sendResponse({ type: 'ERROR', payload: { message: 'No video URL' } }); return; }
+
+  log.info(`Proxy play: ${videoURL.substring(0, 80)}... → ${device.name} (proxy:${proxyPort})`);
+  selectedDevice = device;
+
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    port.postMessage({ type: 'PROXY_PLAY', payload: { device, url: videoURL } });
+
+    const result = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { port.disconnect(); reject(new Error('Timeout')); }, 30000);
+      port.onMessage.addListener((msg) => { clearTimeout(timeout); port.disconnect(); resolve(msg); });
+      port.onDisconnect.addListener(() => { clearTimeout(timeout); reject(new Error(chrome.runtime.lastError?.message || 'Disconnected')); });
+    });
+
+    if (result.type === 'PLAYING') {
+      sendResponse({ type: 'PLAYING', payload: { device: device.name, url: videoURL, proxy: true } });
+    } else {
+      sendResponse({ type: 'ERROR', payload: { message: result.payload?.message || 'Proxy play failed' } });
+    }
+  } catch (err) {
+    sendResponse({ type: 'ERROR', payload: { message: err.message } });
   }
 }
 
 async function handlePause(sendResponse) {
   if (!selectedDevice) { sendResponse({ type: 'ERROR', payload: { message: 'No active playback' } }); return; }
   log.info('Pause');
-  const r = await pause(selectedDevice, log);
-  sendResponse({ type: r.success ? 'PAUSED' : 'ERROR', payload: r.success ? {} : { message: 'Pause failed' } });
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    port.postMessage({ type: 'TV_PAUSE', payload: { device: selectedDevice } });
+    const result = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { port.disconnect(); reject(new Error('Timeout')); }, 10000);
+      port.onMessage.addListener((msg) => { clearTimeout(timeout); port.disconnect(); resolve(msg); });
+      port.onDisconnect.addListener(() => { clearTimeout(timeout); reject(new Error('Disconnected')); });
+    });
+    sendResponse({ type: result.type === 'PAUSED' ? 'PAUSED' : 'ERROR', payload: result.payload || {} });
+  } catch (err) {
+    sendResponse({ type: 'ERROR', payload: { message: err.message } });
+  }
 }
 
 async function handleResume(sendResponse) {
   if (!selectedDevice) { sendResponse({ type: 'ERROR', payload: { message: 'No active playback' } }); return; }
   log.info('Resume');
-  const r = await play(selectedDevice, log);
-  sendResponse({ type: r.success ? 'PLAYING' : 'ERROR', payload: r.success ? {} : { message: 'Resume failed' } });
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    port.postMessage({ type: 'TV_PLAY', payload: { device: selectedDevice, url: '' } });
+    const result = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { port.disconnect(); reject(new Error('Timeout')); }, 10000);
+      port.onMessage.addListener((msg) => { clearTimeout(timeout); port.disconnect(); resolve(msg); });
+      port.onDisconnect.addListener(() => { clearTimeout(timeout); reject(new Error('Disconnected')); });
+    });
+    sendResponse({ type: result.type === 'PLAYING' ? 'PLAYING' : 'ERROR', payload: result.payload || {} });
+  } catch (err) {
+    sendResponse({ type: 'ERROR', payload: { message: err.message } });
+  }
 }
 
 async function handleSetVolume(volume, sendResponse) {
   if (!selectedDevice) { sendResponse({ type: 'ERROR', payload: { message: 'No active playback' } }); return; }
   log.info(`Set volume: ${volume}`);
-  const r = await setVolume(selectedDevice, volume, log);
-  sendResponse({ type: r.success ? 'VOLUME_SET' : 'ERROR', payload: r.success ? { volume } : { message: 'Volume failed' } });
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    port.postMessage({ type: 'TV_SET_VOLUME', payload: { device: selectedDevice, volume } });
+    const result = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { port.disconnect(); reject(new Error('Timeout')); }, 10000);
+      port.onMessage.addListener((msg) => { clearTimeout(timeout); port.disconnect(); resolve(msg); });
+      port.onDisconnect.addListener(() => { clearTimeout(timeout); reject(new Error('Disconnected')); });
+    });
+    sendResponse({ type: result.type === 'VOLUME_SET' ? 'VOLUME_SET' : 'ERROR', payload: result.payload || {} });
+  } catch (err) {
+    sendResponse({ type: 'ERROR', payload: { message: err.message } });
+  }
 }
 
 async function handleGetStatus(sendResponse) {
-  if (!selectedDevice) { sendResponse({ type: 'STATUS', payload: { state: 'STOPPED' } }); return; }
-
-  const transportResult = await getTransportInfo(selectedDevice, log);
-  const volResult = await getVolume(selectedDevice, log);
-
-  const state = parseTransportState(transportResult);
-  const volume = parseCurrentVolume(volResult);
-
-  sendResponse({
-    type: 'STATUS',
-    payload: {
-      state,
-      volume: volume >= 0 ? volume : null,
-      device: selectedDevice.name
-    }
-  });
+  if (!selectedDevice) { sendResponse({ type: 'STATUS', payload: { state: 'STOPPED', proxyPort } }); return; }
+  sendResponse({ type: 'STATUS', payload: { state: 'PLAYING', proxyPort } });
 }
 
 async function handleStop(sendResponse) {
   if (!selectedDevice) { sendResponse({ type: 'ERROR', payload: { message: 'No active playback' } }); return; }
   log.info('Stop');
-  const r = await stop(selectedDevice, log);
-  sendResponse({ type: r.success ? 'STOPPED' : 'ERROR', payload: r.success ? {} : { message: 'Stop failed' } });
+  try {
+    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    port.postMessage({ type: 'TV_STOP', payload: { device: selectedDevice } });
+    const result = await new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => { port.disconnect(); reject(new Error('Timeout')); }, 10000);
+      port.onMessage.addListener((msg) => { clearTimeout(timeout); port.disconnect(); resolve(msg); });
+      port.onDisconnect.addListener(() => { clearTimeout(timeout); reject(new Error('Disconnected')); });
+    });
+    sendResponse({ type: result.type === 'STOPPED' ? 'STOPPED' : 'ERROR', payload: result.payload || {} });
+  } catch (err) {
+    sendResponse({ type: 'ERROR', payload: { message: err.message } });
+  }
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
